@@ -1,5 +1,6 @@
 use crate::core::cycle_manager::EventType;
 use crate::core::emu::Emu;
+use crate::core::spu_mix::ChannelMix;
 use crate::core::CpuType::ARM7;
 use crate::logging::debug_println;
 use crate::presenter::{PRESENTER_AUDIO_OUT_BUF_SIZE, PRESENTER_AUDIO_OUT_SAMPLE_RATE};
@@ -354,6 +355,7 @@ pub struct MainSoundCnt {
 #[derive(Copy, Clone, Default)]
 struct SpuChannel {
     cnt: SoundCnt,
+    mix: ChannelMix,
     sad: u32,
     tmr: u16,
     pnt: u16,
@@ -370,6 +372,11 @@ struct SpuChannel {
 }
 
 impl SpuChannel {
+    #[inline]
+    fn refresh_mix(&mut self) {
+        self.mix = ChannelMix::from_fields(u8::from(self.cnt.volume_mul()), u8::from(self.cnt.volume_div()), u8::from(self.cnt.panning()));
+    }
+
     fn sad_current_ptr(&self) -> *const u8 {
         self.sad_current as _
     }
@@ -411,6 +418,10 @@ crate::savestate::impl_savestate_bytes!(SoundCnt, SoundCapCnt, MainSoundCnt);
 impl Savestate for SpuChannel {
     fn savestate(&mut self, state: &mut crate::savestate::SavestateContext) {
         self.cnt.savestate(state);
+        if !state.is_save() {
+            // Derive coefficients from the saved register; no save-state layout change.
+            self.refresh_mix();
+        }
         self.sad.savestate(state);
         self.tmr.savestate(state);
         self.pnt.savestate(state);
@@ -541,6 +552,7 @@ impl Emu {
 
         mask &= 0xFF7F837F;
         channel.cnt = ((u32::from(channel.cnt) & !mask) | (value & mask)).into();
+        channel.refresh_mix();
 
         debug_println!("spu set cnt {channel_num} {:x}", u32::from(channel.cnt));
 
@@ -764,7 +776,7 @@ impl Emu {
         let channel = &self.spu.channels[channel_num];
         let sad_current_ptr = channel.sad_current_ptr();
 
-        let mut data = match FORMAT {
+        let data = match FORMAT {
             SoundChannelFormat::Pcm8 => ((sad_current_ptr as *const i8).read() as i32) << 8,
             SoundChannelFormat::Pcm16 => (sad_current_ptr as *const i16).read() as i32,
             SoundChannelFormat::ImaAdpcm => channel.adpcm_value as i32,
@@ -808,26 +820,7 @@ impl Emu {
             spu_log!("[{}] end ch{channel_num} (one-shot)", self.cm.get_cycles());
         }
 
-        let channel = &self.spu.channels[channel_num];
-        let volume_mul = u8::from(channel.cnt.volume_mul());
-        if volume_mul != 127 {
-            data = (data * volume_mul as i32) >> 7;
-        }
-
-        let mut volume_div = u8::from(channel.cnt.volume_div());
-        if volume_div == 3 {
-            volume_div += 1;
-        }
-        data >>= volume_div;
-
-        let mut panning = u8::from(channel.cnt.panning());
-        if panning == 127 {
-            panning += 1;
-        }
-        let data_left = (data * (128 - panning as i32)) >> 7;
-        let data_right = (data * panning as i32) >> 7;
-
-        (data_left, data_right)
+        self.spu.channels[channel_num].mix.apply(data)
     }
 
     #[inline(never)]

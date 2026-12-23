@@ -19,6 +19,7 @@ pub mod memory;
 pub mod rtc;
 pub mod spi;
 pub mod spu;
+mod spu_mix;
 pub mod thread_regs;
 pub mod timers;
 mod wifi;
